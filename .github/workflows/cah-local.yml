@@ -1,0 +1,42 @@
+name: CAH local five-worker campaign
+on:
+  push:
+    branches: [experiment]
+    paths:
+      - '.github/workflows/cah-local.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  campaign:
+    runs-on: [self-hosted, linux, x64, rclinnns]
+    timeout-minutes: 120
+    env:
+      RAND_PYTHON: /home/malik/repos/rand/.venv.bak.py312/bin/python
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify existing rand environment
+        run: |
+          test -x "$RAND_PYTHON"
+          "$RAND_PYTHON" -c 'import sys,torch; print(sys.executable,torch.__version__)'
+          "$RAND_PYTHON" - <<'PY'
+          import importlib.util,subprocess,sys
+          deps={"chess":"python-chess","requests":"requests","zstandard":"zstandard","pytest":"pytest","huggingface_hub":"huggingface-hub","einops":"einops"}
+          missing=[pkg for mod,pkg in deps.items() if importlib.util.find_spec(mod) is None]
+          if missing:
+              subprocess.check_call([sys.executable,"-m","pip","install",*missing])
+          PY
+      - name: Regression tests
+        run: '"$RAND_PYTHON" -m pytest tests/test_cf_act.py tests/test_cf_cah.py -q'
+      - name: Parallel campaign
+        run: '"$RAND_PYTHON" -u -m experiments.cah_campaign_parallel --train 12000 --val 2000 --test 4000 --steps 400 --output results/cah-local'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cah-local-five-workers
+          path: results/cah-local/
+          if-no-files-found: warn
