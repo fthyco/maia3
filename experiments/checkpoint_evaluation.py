@@ -1,0 +1,328 @@
+"""P3/P4/P5/P6: frozen checkpoint diagnostics and direct-policy matches.
+All stages use five CPU processes, one thread per process. Outputs are resumable.
+No claim of full end-to-end learning, search strength or independent test accuracy.
+"""
+import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import hashlib
+import itertools
+import json
+import math
+import multiprocessing as mp
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+import chess
+import chess.engine
+import chess.pgn
+import numpy as np
+import torch
+import torch.nn.functional as F
+from experiments.checkpoint_study import cfg, sha, dump, batch, open_cache, CKPT_SHA, KINDS, SEEDS, SCHEDULE
+from experiments.cah_controls import make_head
+from experiments.verify import score, BaseHead
+from maia3.actions import collate_legal_actions, legal_moves_to_actions
+from maia3.dataset import tokenize_board, get_historical_tokens
+from maia3.utils import mirror_move
+from maia3.model_registry import resolve_model_spec, resolve_checkpoint_path
+from maia3.models import MAIA3Model
+
+DATA = None
+MODEL = None
+OFFICIAL = None
+ENGINE = None
+C = None
+OUT = None
+OPENINGS = (
+    "e2e4 e7e5 g1f3 b8c6", "d2d4 d7d5 c2c4 e7e6",
+    "e2e4 c7c5 g1f3 d7d6", "e2e4 e7e6 d2d4 d7d5",
+    "e2e4 c7c6 d2d4 d7d5", "d2d4 g8f6 c2c4 g7g6",
+    "c2c4 e7e5 b1c3 g8f6", "g1f3 d7d5 g2g3 g8f6",
+    "e2e4 d7d5 e4d5 d8d5", "d2d4 f7f5 g1f3 g8f6",
+)
+
+def init(root, out, mode):
+    global DATA, MODEL, OFFICIAL, C, OUT, ENGINE
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    C = cfg()
+    OUT = Path(out)
+    if mode == "diagnostics":
+        DATA = open_cache(Path(root))
+        return
+    ck = Path(resolve_checkpoint_path(resolve_model_spec("maia3-5m")))
+    if sha(ck) != CKPT_SHA:
+        raise ValueError("backbone changed")
+    raw = torch.load(ck,weights_only=True,map_location="cpu")
+    MODEL = MAIA3Model(C).eval()
+    MODEL.load_state_dict({k.replace("smolgen","gab"):v for k,v in raw.get("model_state_dict",raw).items()},strict=True)
+    OFFICIAL = BaseHead(C.dim_vit,C.head_hid_dim).eval()
+    for name in ("proj_sq_from","proj_sq_to","promo_bias_proj"):
+        getattr(OFFICIAL,name).load_state_dict(getattr(MODEL,name).state_dict())
+    exe = shutil.which("stockfish") or ("/usr/games/stockfish" if Path("/usr/games/stockfish").is_file() else None)
+    if exe:
+        ENGINE = chess.engine.SimpleEngine.popen_uci(exe)
+        ENGINE.configure({"Threads":1,"Hash":16})
+        import atexit
+        atexit.register(ENGINE.quit)
+
+def load_head(path):
+    if path == "official":
+        return OFFICIAL
+    ck = torch.load(path,weights_only=True,map_location="cpu")
+    h = make_head(ck["config"]["architecture"],C)
+    h.load_state_dict(ck["head"])
+    return h.eval()
+
+def key(path):
+    if path == "official":
+        return path
+    p = Path(path)
+    return "__".join((p.parent.parent.parent.name,p.parent.parent.name,p.parent.name,p.stem))
+
+def checkpoint_paths(root):
+    runs = json.loads((root/"completed.json").read_text())
+    if len(runs) != 18 or {(r["model"],r["seed"]) for r in runs} != set(itertools.product(KINDS,SEEDS)):
+        raise RuntimeError("main training incomplete")
+    if len({r["lr"] for r in runs}) != 1:
+        raise RuntimeError("expected common LR")
+    paths = []
+    for r in sorted(runs,key=lambda x:(x["model"],x["seed"])):
+        for step in SCHEDULE:
+            p = Path(r["path"])/f"step-{step:06d}.pt"
+            if not p.is_file():
+                raise FileNotFoundError(p)
+            paths.append(str(p))
+    return paths
+
+def stats(x,mask):
+    v = x[mask].double()
+    c = v-v.mean(0)
+    eig = torch.linalg.eigvalsh(c.T@c).clamp_min(0)
+    p = eig/eig.sum().clamp_min(1e-30)
+    rank = torch.exp(-(p*p.clamp_min(1e-30).log()).sum())
+    u = F.normalize(x,dim=-1)*mask[...,None]
+    n = mask.sum(1)
+    sim = ((u.sum(1).square().sum(-1)-u.square().sum((1,2)))/(n*(n-1)).clamp_min(1))[n>1]
+    return {"effective_rank_covariance":float(rank),"mean_norm":float(v.norm(dim=-1).mean()),
+            "within_position_mean_cosine":float(sim.mean()) if len(sim) else None}
+
+def cka(x,y):
+    x,y = x.double(),y.double()
+    x,y = x-x.mean(0),y-y.mean(0)
+    return float((x.T@y).square().sum()/((x.T@x).norm()*(y.T@y).norm()).clamp_min(1e-30))
+
+@torch.no_grad()
+def diagnostics(path):
+    folder = OUT/"representations"/key(path)
+    folder.mkdir(parents=True,exist_ok=True)
+    dest = folder/"metrics.json"
+    if dest.exists() and json.loads(dest.read_text()).get("checkpoint_sha256")==sha(path):
+        return str(dest)
+    h = load_head(path)
+    kind = torch.load(path,weights_only=True,map_location="cpu")["config"]["architecture"]
+    # Same 1000 validation rows for every checkpoint, fixed independently of predictions.
+    ids = np.sort(np.random.default_rng(2026).choice(len(DATA["val"]["labels"]),1000,replace=False))
+    np.save(folder/"row_ids.npy",ids)
+    vals, reps = [], {}
+    def store(name,x,mask):
+        reps.setdefault(name,[]).append(x[mask].cpu().numpy())
+    for start in range(0,len(ids),32):
+        b,a,y = batch(DATA["val"],ids[start:start+32])
+        mask = a["action_mask"]
+        logits = score(h,b,a)
+        prob = logits.softmax(-1)
+        result = {"policy_entropy":float((-(prob*prob.clamp_min(1e-30).log()).sum(1)).sum()),
+                  "nll":float(F.cross_entropy(logits,y,reduction="sum")), "n":len(y)}
+        if isinstance(h,BaseHead):
+            u,v = h.proj_sq_from(b),h.proj_sq_to(b)
+            src = u.gather(1,a["src_sq"][...,None].expand(-1,-1,u.shape[-1]))
+            dst = v.gather(1,a["dst_sq"][...,None].expand(-1,-1,v.shape[-1]))
+            # Pairwise scoring features, not an explicit learned action token.
+            store("bilinear_product",src*dst,mask)
+        else:
+            m = h.constructor(b,a["src_sq"],a["dst_sq"],a["promo_type"])
+            store("initial_action",m,mask)
+            if kind=="LOCAL-FFN":
+                c = m+h.ffn(h.norm(m))
+                store("final_action",c,mask)
+            else:
+                z = h.cross_attention
+                n,l,d = m.shape
+                split = lambda x:x.reshape(n,-1,z.num_heads,z.head_dim).transpose(1,2)
+                q = split(z.q_proj(z.ln_q(b.mean(1,keepdim=True) if kind=="GLOBAL" else m)))
+                source = m if kind=="SAH" else b
+                k,v = split(z.k_proj(source)),split(z.v_proj(source))
+                w = q@k.transpose(-2,-1)/math.sqrt(z.head_dim)
+                if kind=="SAH":
+                    w=w.masked_fill(~mask[:,None,None,:],-torch.inf)
+                w=w.softmax(-1)
+                ctx=z.out_proj((w@v).transpose(1,2).reshape(n,-1,d))
+                if kind=="GLOBAL":
+                    ctx=ctx.expand(-1,l,-1)
+                    w=w.expand(-1,-1,l,-1)
+                u=m+ctx
+                c=u+z.ffn(z.ln_ffn(u))
+                reconstructed=h.fc2(h.act(h.fc1(h.ln(c)))).squeeze(-1).masked_fill(~mask,-torch.inf)
+                torch.testing.assert_close(reconstructed[mask],logits[mask],atol=2e-5,rtol=2e-5)
+                store("context",ctx,mask)
+                store("residual_action",u,mask)
+                store("final_action",c,mask)
+                # Intervention: replace each legal move's context with position mean, leave learned weights unchanged.
+                mean=(ctx*mask[...,None]).sum(1,keepdim=True)/mask.sum(1)[:,None,None]
+                changed=m+mean
+                changed=changed+z.ffn(z.ln_ffn(changed))
+                altered=h.fc2(h.act(h.fc1(h.ln(changed)))).squeeze(-1).masked_fill(~mask,-torch.inf)
+                result["shared_context_delta_nll"]=float(F.cross_entropy(altered,y,reduction="sum")-F.cross_entropy(logits,y,reduction="sum"))
+                result["shared_context_flip"]=float((altered.argmax(1)!=logits.argmax(1)).sum())
+                entropy=-(w*w.clamp_min(1e-30).log()).sum(-1).mean(1)
+                result["attention_entropy_sum"]=float(entropy[mask].sum())
+                result["legal_actions"]=int(mask.sum())
+                wm=(w*mask[:,None,:,None]).sum(2,keepdim=True)/mask.sum(1)[:,None,None,None]
+                result["attention_l1_from_mean_sum"]=float(((w-wm).abs().sum(-1).mean(1)*mask).sum())
+            # Within-position dispersion of actual final decision representations.
+            norms=F.normalize(c,dim=-1)*mask[...,None]
+            count=mask.sum(1)
+            sim=(norms.sum(1).square().sum(-1)-norms.square().sum((1,2)))/(count*(count-1)).clamp_min(1)
+            result["cosine_sum"]=float(sim[count>1].sum())
+            result["cosine_n"]=int((count>1).sum())
+        vals.append(result)
+    flat={name:np.concatenate(xs) for name,xs in reps.items()}
+    # Store full legal-action representations aligned by row and legal-action order.
+    np.savez(folder/"representations.npz",**flat)
+    n=sum(v["n"] for v in vals)
+    m={"checkpoint":path,"checkpoint_sha256":sha(path),"split":"validation_diagnostic_not_independent_test",
+       "positions":n,"policy_entropy":sum(v["policy_entropy"] for v in vals)/n,
+       "nll":sum(v["nll"] for v in vals)/n,"representations":{}}
+    for name,x in flat.items():
+        t=torch.from_numpy(x).double()
+        centered=t-t.mean(0)
+        eig=torch.linalg.eigvalsh(centered.T@centered).clamp_min(0)
+        p=eig/eig.sum().clamp_min(1e-30)
+        m["representations"][name]={"effective_rank_covariance":float(torch.exp(-(p*p.clamp_min(1e-30).log()).sum())),"mean_norm":float(t.norm(dim=-1).mean())}
+    if "initial_action" in flat:
+        m["initial_final_cka"]=cka(torch.from_numpy(flat["initial_action"]),torch.from_numpy(flat["final_action"]))
+        denom=sum(v["cosine_n"] for v in vals)
+        m["final_within_position_cosine"]=sum(v["cosine_sum"] for v in vals)/max(1,denom)
+    if "context" in flat:
+        count=sum(v["legal_actions"] for v in vals)
+        m.update(shared_context_delta_nll=sum(v["shared_context_delta_nll"] for v in vals)/n,
+                 shared_context_flip_rate=sum(v["shared_context_flip"] for v in vals)/n,
+                 attention_entropy=sum(v["attention_entropy_sum"] for v in vals)/count,
+                 attention_l1_from_mean=sum(v["attention_l1_from_mean_sum"] for v in vals)/count)
+    dump(dest,m)
+    print("diagnostics",key(path),flush=True)
+    return str(dest)
+
+def new_game(opening, reverse):
+    board=chess.Board()
+    history=deque([tokenize_board(board)],maxlen=C.history)
+    for u in opening.split():
+        board.push_uci(u)
+        history.append(tokenize_board(board))
+    return {"board":board,"history":history,"reverse":reverse,"moves":[]}
+
+@torch.no_grad()
+def tournament(task):
+    left,right,group=task
+    folder=OUT/"matches"/group
+    folder.mkdir(parents=True,exist_ok=True)
+    dest=folder/(key(left)+"__VS__"+key(right)+".json")
+    hashes=[sha(p) if p!="official" else CKPT_SHA for p in (left,right)]
+    if dest.exists() and json.loads(dest.read_text()).get("hashes")==hashes:
+        return str(dest)
+    heads=[load_head(left),load_head(right)]
+    games=[new_game(o,rev) for o in OPENINGS for rev in (False,True)]
+    cap=240
+    captured=[]
+    hook=MODEL.transformer.register_forward_hook(lambda m,i,o:captured.append(o.detach()))
+    try:
+        while True:
+            active=[g for g in games if g["board"].outcome(claim_draw=True) is None and g["board"].ply()<cap]
+            if not active:
+                break
+            toks=torch.stack([get_historical_tokens(g["history"],C,0.,0.,0.,0.) for g in active])
+            elo=torch.full((len(active),),1500)
+            MODEL(toks,elo,elo)
+            features=captured.pop()
+            for side in (0,1):
+                idx=[i for i,g in enumerate(active) if int((not g["board"].turn)^g["reverse"])==side]
+                if not idx:
+                    continue
+                rows=[active[i] for i in idx]
+                legal=[legal_moves_to_actions(g["board"]) for g in rows]
+                a=collate_legal_actions(legal)
+                logits=score(heads[side],features[idx],a)
+                probs=logits.softmax(-1)
+                ent=-(probs*probs.clamp_min(1e-30).log()).sum(1)
+                for j,g in enumerate(rows):
+                    board=g["board"]
+                    u=legal[j][int(logits[j].argmax())][3]
+                    move=chess.Move.from_uci(u if board.turn else mirror_move(u))
+                    row={"side":side,"ply":board.ply(),"fen":board.fen(),"uci":move.uci(),
+                         "entropy":float(ent[j]),"capture":board.is_capture(move),
+                         "check":board.gives_check(move),"promotion":bool(move.promotion)}
+                    if ENGINE is not None and board.ply()%24 in (4,5):
+                        # Fixed node budget, paired best-move and chosen-move analyses.
+                        lim=chess.engine.Limit(nodes=1500)
+                        best=ENGINE.analyse(board,lim)["score"].pov(board.turn).score(mate_score=10000)
+                        chosen=ENGINE.analyse(board,lim,root_moves=[move])["score"].pov(board.turn).score(mate_score=10000)
+                        row["engine_cp_loss"]=max(0,best-chosen)
+                    g["moves"].append(row)
+                    board.push(move)
+                    g["history"].append(tokenize_board(board))
+    finally:
+        hook.remove()
+    records=[]
+    for i,g in enumerate(games):
+        outcome=g["board"].outcome(claim_draw=True)
+        white_left=not g["reverse"]
+        result=outcome.result() if outcome else "*"
+        left_score=.5 if outcome is None or outcome.winner is None else float(outcome.winner==white_left)
+        pgn=chess.pgn.Game.from_board(g["board"])
+        pgn.headers["White"]=key(left if white_left else right)
+        pgn.headers["Black"]=key(right if white_left else left)
+        pgn.headers["Result"]=result
+        records.append({"opening":OPENINGS[i//2],"left_white":white_left,"result":result,
+                        "termination":outcome.termination.name if outcome else "PLY_CAP_UNRESOLVED",
+                        "left_score_operational":left_score,"moves":g["moves"],"pgn":str(pgn)})
+    mean=sum(r["left_score_operational"] for r in records)/len(records)
+    # Finite point estimate with Jeffreys-style half-score smoothing, not a confidence interval.
+    smooth=(mean*len(records)+.5)/(len(records)+1)
+    dump(dest,{"left":left,"right":right,"hashes":hashes,"elo_condition":1500,
+               "selection":"greedy legal policy, no search","ply_cap":cap,
+               "engine":"stockfish, 1500 nodes, fixed ply subsample" if ENGINE else None,
+               "score":mean,"relative_elo_smoothed":400*math.log10(smooth/(1-smooth)),
+               "unresolved":sum(r["result"]=="*" for r in records),"games":records})
+    print("matches",group,key(left),key(right),mean,flush=True)
+    return str(dest)
+
+def parallel(tasks,fn,cache,out,mode):
+    with ProcessPoolExecutor(max_workers=5,mp_context=mp.get_context("spawn"),initializer=init,
+                             initargs=(str(cache),str(out),mode)) as pool:
+        fs=[pool.submit(fn,x) for x in tasks]
+        return [f.result() for f in as_completed(fs)]
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("stage",choices=("diagnostics","matches"))
+    p.add_argument("--root",default="results/cah-shared")
+    a=p.parse_args()
+    root=Path(a.root).resolve()
+    paths=checkpoint_paths(root/"train")
+    if a.stage=="diagnostics":
+        files=parallel(paths,diagnostics,root/"cache",root,"diagnostics")
+        dump(root/"diagnostics_completed.json",files)
+    else:
+        jobs=[(p,"official","reference") for p in paths]
+        final={ (Path(p).parent.parent.parent.name,int(Path(p).parent.parent.name.split("-")[1])):p
+                for p in paths if Path(p).stem=="step-006400"}
+        jobs += [(final[(a,s)],final[(b,s)],"final") for s in SEEDS for a,b in itertools.combinations(KINDS,2)]
+        files=parallel(jobs,tournament,root/"cache",root,"matches")
+        dump(root/"matches_completed.json",files)
+
+if __name__=="__main__":
+    main()
