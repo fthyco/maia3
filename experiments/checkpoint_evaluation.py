@@ -12,8 +12,6 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 import shutil
-import subprocess
-import time
 
 import chess
 import chess.engine
@@ -21,7 +19,7 @@ import chess.pgn
 import numpy as np
 import torch
 import torch.nn.functional as F
-from experiments.checkpoint_study import cfg, sha, dump, batch, open_cache, CKPT_SHA, KINDS, SEEDS, SCHEDULE
+from experiments.checkpoint_study import cfg, sha, dump, batch, open_cache, CKPT_SHA, KINDS, SEEDS, SCHEDULE, VOCAB
 from experiments.cah_controls import make_head
 from experiments.verify import score, BaseHead
 from maia3.actions import collate_legal_actions, legal_moves_to_actions
@@ -36,6 +34,7 @@ OFFICIAL = None
 ENGINE = None
 C = None
 OUT = None
+PROBE = None
 OPENINGS = (
     "e2e4 e7e5 g1f3 b8c6", "d2d4 d7d5 c2c4 e7e6",
     "e2e4 c7c5 g1f3 d7d6", "e2e4 e7e6 d2d4 d7d5",
@@ -45,13 +44,14 @@ OPENINGS = (
 )
 
 def init(root, out, mode):
-    global DATA, MODEL, OFFICIAL, C, OUT, ENGINE
+    global DATA, MODEL, OFFICIAL, C, OUT, ENGINE, PROBE
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     C = cfg()
     OUT = Path(out)
     if mode == "diagnostics":
         DATA = open_cache(Path(root))
+        PROBE = np.load(OUT/"probe_targets.npz")
         return
     ck = Path(resolve_checkpoint_path(resolve_model_spec("maia3-5m")))
     if sha(ck) != CKPT_SHA:
@@ -115,17 +115,86 @@ def cka(x,y):
     x,y = x-x.mean(0),y-y.mean(0)
     return float((x.T@y).square().sum()/((x.T@x).norm()*(y.T@y).norm()).clamp_min(1e-30))
 
+def prepare_probe_targets(root):
+    import pyarrow.parquet as pq
+    data = open_cache(root/"cache")["val"]
+    ids = np.sort(np.random.default_rng(2026).choice(len(data["labels"]),1000,replace=False))
+    table = pq.read_table(root/"cache"/"val"/"sample.parquet", columns=["piece_ids","ep_square"]).take(__import__("pyarrow").array(ids))
+    targets, groups = [], []
+    for i,r in enumerate(table.to_pylist()):
+        board = chess.Board(None)
+        for sq,p in enumerate(r["piece_ids"][-1]):
+            if p:
+                board.set_piece_at(sq,chess.Piece((p-1)%6+1,p<=6))
+        ep=int(r["ep_square"][-1])
+        board.ep_square=None if ep<0 else ep
+        legal=[chess.Move.from_uci(VOCAB[int(v)])
+               for v in data["vocab_idx"][ids[i],:data["legal_counts"][ids[i]]]]
+        expected=set(legal)
+        for rights in range(16):
+            board.castling_rights=sum(chess.BB_SQUARES[sq] for j,sq in enumerate((chess.A1,chess.H1,chess.A8,chess.H8)) if rights & (1<<j))
+            if board.is_valid() and set(board.legal_moves)==expected:
+                break
+        else:
+            raise ValueError("probe position legal-mask mismatch")
+        for move in legal:
+            targets.append([board.is_capture(move),board.gives_check(move),
+                            board.is_attacked_by(chess.BLACK,move.to_square),
+                            board.is_pinned(chess.WHITE,move.from_square)])
+            groups.append(i)
+    np.savez(root/"probe_targets.npz",ids=ids,targets=np.asarray(targets,dtype=np.float32),groups=np.asarray(groups))
+
+def probes(x):
+    # Fixed position-level split, identical labels and probe capacity across heads.
+    labels=torch.from_numpy(PROBE["targets"])
+    groups=PROBE["groups"]
+    train_groups=np.random.default_rng(712).permutation(1000)[:700]
+    train=torch.from_numpy(np.isin(groups,train_groups))
+    test=~train
+    x=torch.from_numpy(x).float()
+    if len(x)!=len(labels):
+        raise ValueError("probe alignment mismatch")
+    mu=x[train].mean(0)
+    sd=x[train].std(0,unbiased=False).clamp_min(1e-5)
+    x=(x-mu)/sd
+    results={}
+    for j,name in enumerate(("capture","gives_check","destination_attacked","source_pinned")):
+        y=labels[:,j]
+        if y[train].sum()==0 or (1-y[train]).sum()==0 or y[test].sum()==0 or (1-y[test]).sum()==0:
+            results[name]={"status":"insufficient_classes"}
+            continue
+        torch.manual_seed(42)
+        h=torch.nn.Linear(x.shape[-1],1)
+        opt=torch.optim.Adam(h.parameters(),lr=.01)
+        ix=train.nonzero().flatten()
+        pos=y[train].sum()
+        weight=((len(ix)-pos)/pos).reshape(1)
+        g=torch.Generator().manual_seed(42)
+        for _ in range(5):
+            for ids in ix[torch.randperm(len(ix),generator=g)].split(256):
+                opt.zero_grad(set_to_none=True)
+                loss=F.binary_cross_entropy_with_logits(h(x[ids]).flatten(),y[ids],pos_weight=weight)
+                loss.backward()
+                opt.step()
+        with torch.no_grad():
+            pred=h(x[test]).flatten()>=0
+            yt=y[test].bool()
+            tpr=float(pred[yt].float().mean())
+            tnr=float((~pred[~yt]).float().mean())
+        results[name]={"balanced_accuracy":(tpr+tnr)/2,"positive_rate":float(yt.float().mean()),"test_actions":int(test.sum())}
+    return results
+
 @torch.no_grad()
 def diagnostics(path):
     folder = OUT/"representations"/key(path)
     folder.mkdir(parents=True,exist_ok=True)
     dest = folder/"metrics.json"
-    if dest.exists() and json.loads(dest.read_text()).get("checkpoint_sha256")==sha(path):
+    if dest.exists() and json.loads(dest.read_text()).get("checkpoint_sha256")==sha(path) and (folder/"representations.npz").exists():
         return str(dest)
     h = load_head(path)
     kind = torch.load(path,weights_only=True,map_location="cpu")["config"]["architecture"]
     # Same 1000 validation rows for every checkpoint, fixed independently of predictions.
-    ids = np.sort(np.random.default_rng(2026).choice(len(DATA["val"]["labels"]),1000,replace=False))
+    ids = PROBE["ids"]
     np.save(folder/"row_ids.npy",ids)
     vals, reps = [], {}
     def store(name,x,mask):
@@ -203,6 +272,9 @@ def diagnostics(path):
         eig=torch.linalg.eigvalsh(centered.T@centered).clamp_min(0)
         p=eig/eig.sum().clamp_min(1e-30)
         m["representations"][name]={"effective_rank_covariance":float(torch.exp(-(p*p.clamp_min(1e-30).log()).sum())),"mean_norm":float(t.norm(dim=-1).mean())}
+        if name in ("bilinear_product","initial_action","final_action"):
+            with torch.enable_grad():
+                m["representations"][name]["linear_probes"]=probes(x)
     if "initial_action" in flat:
         m["initial_final_cka"]=cka(torch.from_numpy(flat["initial_action"]),torch.from_numpy(flat["final_action"]))
         denom=sum(v["cosine_n"] for v in vals)
@@ -314,6 +386,7 @@ def main():
     root=Path(a.root).resolve()
     paths=checkpoint_paths(root/"train")
     if a.stage=="diagnostics":
+        prepare_probe_targets(root)
         files=parallel(paths,diagnostics,root/"cache",root,"diagnostics")
         dump(root/"diagnostics_completed.json",files)
     else:
