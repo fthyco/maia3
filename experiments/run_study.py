@@ -97,8 +97,13 @@ def main():
     lr=choose_lr(root)
     # Keep cache and pilot; never call prepare again.
     # Full raw action representations plus checkpoints and games may require substantial storage.
-    if shutil.disk_usage(root).free < 2*1024**3:
-        raise RuntimeError("Too little free space for checkpoint outputs; free disk before continuing")
+    counts=np.load(root/"cache"/"val"/"legal_counts.npy",mmap_mode="r")
+    ids=np.sort(np.random.default_rng(2026).choice(len(counts),1000,replace=False))
+    reps_bytes=int(counts[ids].sum())*256*4*27*(1+2+4*4)
+    existing=sum(p.stat().st_size for p in (root/"representations").glob("*/representations.npz"))
+    needed=max(0,reps_bytes-existing)+3*1024**3
+    if shutil.disk_usage(root).free < needed:
+        raise RuntimeError(f"Need about {needed/1024**3:.1f} GiB additional free space for raw representations and outputs")
     command("experiments.checkpoint_study","train","--cache",str(root/"cache"),"--output",str(root/"train"),"--lr",str(lr))
     command("experiments.checkpoint_evaluation","diagnostics","--root",str(root))
     command("experiments.checkpoint_evaluation","test","--root",str(root))
