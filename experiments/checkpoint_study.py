@@ -16,7 +16,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from experiments.cah_controls import KINDS, make_head
-from experiments.cah_campaign_parallel import batch, evaluate
 from experiments.verify import score
 from maia3.actions import legal_moves_to_actions
 from maia3.utils import get_all_possible_moves
@@ -61,7 +60,8 @@ def history_orientation(rows):
     votes = [0, 0]
     for row in rows:
         x = np.asarray(row["piece_ids"], dtype=np.int16)
-        assert x.shape == (7, 64) and x.min() >= 0 and x.max() <= 12
+        if x.shape != (7, 64) or x.min() < 0 or x.max() > 12:
+            raise ValueError("unexpected history shape or piece codes")
         a, b = x[:-1], x[1:]
         fixed = (a != b).sum(-1)
         own = (mirror_codes(a) != b).sum(-1)
@@ -118,13 +118,13 @@ def sample_parquet(source, dest, n, seed):
     rng = np.random.default_rng(seed)
     ids = np.sort(rng.choice(f.metadata.num_rows, size=n, replace=False))
     offset = 0
-    with pq.ParquetWriter(dest, f.schema_arrow.select(COLS) if hasattr(f.schema_arrow, "select") else pa.schema([f.schema_arrow.field(c) for c in COLS], metadata=f.schema_arrow.metadata)) as w:
+    with pq.ParquetWriter(dest, pa.schema([f.schema_arrow.field(c) for c in COLS], metadata=f.schema_arrow.metadata)) as w:
         for i in range(f.num_row_groups):
             size = f.metadata.row_group(i).num_rows
             a,b = np.searchsorted(ids, [offset,offset+size])
             if b > a:
                 t = f.read_row_group(i, columns=COLS)
-                w.write_table(t.take(pa.array(ids[a:b]-offset)))
+                w.write_table(t.take(pa.array(ids[a:b]-offset)).replace_schema_metadata(f.schema_arrow.metadata))
             offset += size
     return hashlib.sha256(ids.tobytes()).hexdigest()
 
@@ -147,6 +147,7 @@ def prepare(root):
                 "history": "7 stored, left-pad to 8; approximate oldest history", "splits": {},
                 "test_status": "not accessed; independent test required later"}
     orientation = None
+    # Validate both split encodings before the long feature extraction.
     for split, name in FILES.items():
         folder = root/split
         folder.mkdir(exist_ok=True)
@@ -165,7 +166,7 @@ def prepare(root):
         # Store compact action indices and FP32 features on disk; no /dev/shm allocation.
         n = SIZES[split]
         arrays = {"features": np.lib.format.open_memmap(folder/"features.npy", mode="w+", dtype="float32", shape=(n,64,c.dim_vit)),
-                  "vocab_idx": np.lib.format.open_memmap(folder/"vocab_idx.npy", mode="w+", dtype="int64", shape=(n,256)),
+                  "vocab_idx": np.lib.format.open_memmap(folder/"vocab_idx.npy", mode="w+", dtype="int16", shape=(n,256)),
                   "labels": np.lib.format.open_memmap(folder/"labels.npy", mode="w+", dtype="int64", shape=(n,)),
                   "legal_counts": np.lib.format.open_memmap(folder/"legal_counts.npy", mode="w+", dtype="int64", shape=(n,))}
         captured = []
@@ -200,21 +201,42 @@ def prepare(root):
 
 def open_cache(root):
     ds = {}
-    # mmap mode c: private writable view, no full array copies and no writes to disk.
-    # Derived action arrays are small enough for per-worker storage.
-    lut = np.zeros((4353,3), dtype=np.int64)
-    for i,m in enumerate(VOCAB):
-        lut[i+1] = (chess.parse_square(m[:2]),chess.parse_square(m[2:4])," qrbn".index(m[4:]) if len(m)==5 else 0)
     for k in FILES:
         folder = root/k
-        v = np.load(folder/"vocab_idx.npy",mmap_mode="c")
-        a = lut[v+1]
-        actions = {"src_sq":torch.from_numpy(a[:,:,0]), "dst_sq":torch.from_numpy(a[:,:,1]),
-                   "promo_type":torch.from_numpy(a[:,:,2]), "action_mask":torch.from_numpy(v>=0),
-                   "vocab_idx":torch.from_numpy(v), "legal_counts":torch.from_numpy(np.load(folder/"legal_counts.npy",mmap_mode="c"))}
-        ds[k] = (torch.from_numpy(np.load(folder/"features.npy",mmap_mode="c")), actions,
-                 torch.from_numpy(np.load(folder/"labels.npy",mmap_mode="c")), [])
+        ds[k] = {name:np.load(folder/(name+".npy"),mmap_mode="r")
+                 for name in ("features","vocab_idx","labels","legal_counts")}
     return ds
+
+LUT = np.zeros((4353,3),dtype=np.int64)
+for i,m in enumerate(VOCAB):
+    LUT[i+1] = (chess.parse_square(m[:2]),chess.parse_square(m[2:4])," qrbn".index(m[4:]) if len(m)==5 else 0)
+
+def batch(ds,ids):
+    ids = np.asarray(ids)
+    counts = ds["legal_counts"][ids]
+    v = ds["vocab_idx"][ids,:int(counts.max())].astype(np.int64)
+    a = LUT[v+1]
+    actions = {"src_sq":torch.from_numpy(a[:,:,0]),"dst_sq":torch.from_numpy(a[:,:,1]),
+               "promo_type":torch.from_numpy(a[:,:,2]),"action_mask":torch.from_numpy(v>=0),
+               "vocab_idx":torch.from_numpy(v),"legal_counts":torch.from_numpy(counts)}
+    return torch.from_numpy(ds["features"][ids]),actions,torch.from_numpy(ds["labels"][ids])
+
+@torch.no_grad()
+def evaluate(head,ds):
+    head.eval()
+    total = torch.zeros(4,dtype=torch.float64)
+    n = len(ds["labels"])
+    for start in range(0,n,128):
+        b,a,y = batch(ds,np.arange(start,min(start+128,n)))
+        logits = score(head,b,a)
+        probs = logits.softmax(-1)
+        p = probs.gather(1,y[:,None]).squeeze(1)
+        top = logits.topk(min(3,logits.shape[-1]),dim=-1).indices
+        total += torch.stack((F.cross_entropy(logits,y,reduction="none").double().sum(),
+                             (top[:,0]==y).double().sum(),
+                             ((top==y[:,None]) & a["action_mask"].gather(1,top)).any(1).double().sum(),
+                             (probs.square().sum(1)-2*p+1).double().sum()))
+    return dict(zip(("nll","accuracy","top3","brier"),(total/n).tolist())),None
 
 def init_worker(root):
     global DATA
