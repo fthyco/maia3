@@ -130,8 +130,11 @@ def sample_parquet(source, dest, n, seed):
 
 def prepare(root):
     import pyarrow.parquet as pq
+    import shutil
     from huggingface_hub import HfApi, hf_hub_download
     root.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(root).free < 9 * 1024**3:
+        raise RuntimeError("At least 9 GiB free required for FP32 feature cache and samples; allow extra HF download storage")
     if (root/"manifest.json").exists():
         raise RuntimeError("cache exists; use pilot or choose a new cache directory")
     revision = HfApi().dataset_info(REPO).sha
@@ -148,6 +151,7 @@ def prepare(root):
                 "test_status": "not accessed; independent test required later"}
     orientation = None
     # Validate both split encodings before the long feature extraction.
+    gated = {}
     for split, name in FILES.items():
         folder = root/split
         folder.mkdir(exist_ok=True)
@@ -163,6 +167,11 @@ def prepare(root):
         for r in rows:
             check_legal(r)
         print("encoding_gate", split, orient, votes, len(rows), "legal masks checked", flush=True)
+        gated[split] = (name, ids_hash, votes)
+    for split, (name, ids_hash, votes) in gated.items():
+        folder = root/split
+        dest = folder/"sample.parquet"
+        f = pq.ParquetFile(dest)
         # Store compact action indices and FP32 features on disk; no /dev/shm allocation.
         n = SIZES[split]
         arrays = {"features": np.lib.format.open_memmap(folder/"features.npy", mode="w+", dtype="float32", shape=(n,64,c.dim_vit)),
@@ -302,10 +311,14 @@ def train_one(task):
         opt.step()
         if step in checkpoints:
             record(step,float(loss.detach()),float(grad))
-    return {"model":kind,"seed":seed,"lr":lr,"step":steps,"path":str(run)}
+    final = json.loads((run/f"step-{steps:06d}.json").read_text())
+    return {"model":kind,"seed":seed,"lr":lr,"step":steps,"path":str(run),"final_validation":final["val"]}
 
 def launch(root,out,stage,lr):
     manifest = json.loads((root/"manifest.json").read_text())
+    for split in FILES:
+        if sha(root/split/"sample.parquet") != manifest["splits"][split]["sample_sha256"]:
+            raise ValueError("sample hash mismatch: "+split)
     out.mkdir(parents=True,exist_ok=True)
     steps = 800 if stage=="pilot" else 6400
     seeds = (42,) if stage=="pilot" else SEEDS
