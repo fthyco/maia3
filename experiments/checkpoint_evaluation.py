@@ -12,6 +12,10 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 import shutil
+import io
+import random
+import requests
+import zstandard
 
 import chess
 import chess.engine
@@ -19,7 +23,7 @@ import chess.pgn
 import numpy as np
 import torch
 import torch.nn.functional as F
-from experiments.checkpoint_study import cfg, sha, dump, batch, open_cache, CKPT_SHA, KINDS, SEEDS, SCHEDULE, VOCAB
+from experiments.checkpoint_study import cfg, sha, dump, batch, open_cache, evaluate, CKPT_SHA, KINDS, SEEDS, SCHEDULE, VOCAB
 from experiments.cah_controls import make_head
 from experiments.verify import score, BaseHead
 from maia3.actions import collate_legal_actions, legal_moves_to_actions
@@ -49,6 +53,9 @@ def init(root, out, mode):
     torch.set_num_interop_threads(1)
     C = cfg()
     OUT = Path(out)
+    if mode == "test":
+        DATA = {"test":{n:np.load(Path(root)/"test"/(n+".npy"),mmap_mode="r") for n in ("features","vocab_idx","labels","legal_counts")}}
+        return
     if mode == "diagnostics":
         DATA = open_cache(Path(root))
         PROBE = np.load(OUT/"probe_targets.npz")
@@ -378,9 +385,128 @@ def parallel(tasks,fn,cache,out,mode):
         fs=[pool.submit(fn,x) for x in tasks]
         return [f.result() for f in as_completed(fs)]
 
+def prepare_holdout(root):
+    """Generate a single shared held-out Parquet from fresh games, independent of LR selection."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    folder=root/"cache"/"test"
+    folder.mkdir(parents=True,exist_ok=True)
+    source="https://database.lichess.org/standard/lichess_db_standard_rated_2026-08.pgn.zst"
+    dest=folder/"sample.parquet"
+    manifest=folder/"manifest.json"
+    if manifest.exists():
+        m=json.loads(manifest.read_text())
+        if m["sample_sha256"]!=sha(dest) or m["source"]!=source or m["encoder_sha256"]!=CKPT_SHA:
+            raise ValueError("holdout manifest mismatch")
+        return
+    c=cfg()
+    if not dest.exists():
+        rng=random.Random(8122026)
+        rows=[]
+        seen=set()
+        with requests.get(source,stream=True,timeout=(30,120)) as resp:
+            resp.raise_for_status()
+            with zstandard.ZstdDecompressor().stream_reader(resp.raw) as raw:
+                with io.TextIOWrapper(raw,encoding="utf-8") as stream:
+                    while len(rows)<10000:
+                        game=chess.pgn.read_game(stream)
+                        if game is None:
+                            raise RuntimeError("holdout source exhausted")
+                        h=game.headers
+                        if h.get("Event")!="Rated Blitz game" or game.errors or not h.get("UTCDate","").startswith("2026.08") or h.get("Variant","Standard")!="Standard":
+                            continue
+                        if any(h.get(x+"Title")=="BOT" for x in ("White","Black")):
+                            continue
+                        try:
+                            ratings=[int(h[x+"Elo"]) for x in ("White","Black")]
+                        except (KeyError,ValueError):
+                            continue
+                        if not all(800<=v<=3000 for v in ratings):
+                            continue
+                        moves=list(game.mainline_moves())
+                        if len(moves)<24 or game.board().fen()!=chess.Board().fen():
+                            continue
+                        gid=hashlib.sha256(" ".join(m.uci() for m in moves).encode()).hexdigest()
+                        if gid in seen:
+                            continue
+                        seen.add(gid)
+                        # One position per game avoids within-game dependence.
+                        chosen=rng.randrange(8,len(moves))
+                        board=game.board()
+                        history=deque([tokenize_board(board)],maxlen=c.history)
+                        for move in moves[:chosen]:
+                            board.push(move)
+                            history.append(tokenize_board(board))
+                        legal=legal_moves_to_actions(board)
+                        label=moves[chosen].uci() if board.turn else mirror_move(moves[chosen].uci())
+                        target=next(i for i,a in enumerate(legal) if a[3]==label)
+                        elo,opp=ratings if board.turn else ratings[::-1]
+                        tokens=get_historical_tokens(history,c,0.,0.,0.,0.)
+                        rows.append({"game_hash":gid,"fen":board.fen(),"ply":chosen,
+                                     "tokens":tokens.to(torch.uint8).numpy().tobytes(),
+                                     "self_elo":elo,"oppo_elo":opp,"legal_idx":[a[4] for a in legal],"target":target})
+                        if len(rows)%1000==0:
+                            print("holdout sample",len(rows),flush=True)
+        tmp=dest.with_suffix(".tmp")
+        pq.write_table(pa.Table.from_pylist(rows),tmp)
+        tmp.replace(dest)
+        del rows
+    f=pq.ParquetFile(dest)
+    if f.metadata.num_rows!=10000:
+        raise ValueError("incomplete holdout")
+    ck=Path(resolve_checkpoint_path(resolve_model_spec("maia3-5m")))
+    if sha(ck)!=CKPT_SHA:
+        raise ValueError("backbone changed")
+    model=MAIA3Model(c).eval()
+    raw=torch.load(ck,weights_only=True,map_location="cpu")
+    model.load_state_dict({k.replace("smolgen","gab"):v for k,v in raw.get("model_state_dict",raw).items()},strict=True)
+    n=10000
+    arrays={k:np.lib.format.open_memmap(folder/(k+".npy"),mode="w+",dtype=dtype,shape=shape)
+            for k,dtype,shape in (("features","float32",(n,64,c.dim_vit)),("vocab_idx","int16",(n,256)),("labels","int64",(n,)),("legal_counts","int64",(n,)))}
+    captured=[]
+    hook=model.transformer.register_forward_hook(lambda m,i,o:captured.append(o.detach()))
+    offset=0
+    try:
+        with torch.no_grad():
+            for rb in f.iter_batches(batch_size=64):
+                rows=rb.to_pylist()
+                for i,r in enumerate(rows,offset):
+                    legal=r["legal_idx"]
+                    arrays["vocab_idx"][i]=-1
+                    arrays["vocab_idx"][i,:len(legal)]=legal
+                    arrays["labels"][i]=r["target"]
+                    arrays["legal_counts"][i]=len(legal)
+                x=np.stack([np.frombuffer(r["tokens"],dtype=np.uint8).reshape(64,12*c.history+1) for r in rows])
+                model(torch.from_numpy(x).float(),torch.tensor([r["self_elo"] for r in rows]),torch.tensor([r["oppo_elo"] for r in rows]))
+                arrays["features"][offset:offset+len(rows)]=captured.pop().numpy()
+                offset+=len(rows)
+                if offset%1024==0 or offset==n:
+                    print("holdout cache",offset,flush=True)
+    finally:
+        hook.remove()
+    for a in arrays.values():
+        a.flush()
+    dump(manifest,{"source":source,"sample_sha256":sha(dest),"encoder_sha256":CKPT_SHA,"positions":n,
+                   "history":8,"sampling":"one position per unique move-sequence game; rated blitz 800-3000 Elo, August 2026",
+                   "limitation":"different source period and full history vs padded training data; no proof of original-pretraining disjointness"})
+
+def test_checkpoint(path):
+    folder=OUT/"heldout"
+    folder.mkdir(parents=True,exist_ok=True)
+    dest=folder/(key(path)+".json")
+    digest=sha(path)
+    if dest.exists() and json.loads(dest.read_text()).get("checkpoint_sha256")==digest:
+        return str(dest)
+    h=load_head(path)
+    metrics,_=evaluate(h,DATA["test"])
+    dump(dest,{"checkpoint":path,"checkpoint_sha256":digest,"metrics":metrics,
+               "test_manifest_sha256":sha(OUT/"cache"/"test"/"manifest.json")})
+    print("heldout",key(path),metrics,flush=True)
+    return str(dest)
+
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("stage",choices=("diagnostics","matches"))
+    p.add_argument("stage",choices=("diagnostics","matches","test"))
     p.add_argument("--root",default="results/cah-shared")
     a=p.parse_args()
     root=Path(a.root).resolve()
@@ -389,6 +515,10 @@ def main():
         prepare_probe_targets(root)
         files=parallel(paths,diagnostics,root/"cache",root,"diagnostics")
         dump(root/"diagnostics_completed.json",files)
+    elif a.stage=="test":
+        prepare_holdout(root)
+        files=parallel([p for p in paths if Path(p).stem=="step-006400"],test_checkpoint,root/"cache",root,"test")
+        dump(root/"heldout_completed.json",files)
     else:
         jobs=[(p,"official","reference") for p in paths]
         final={ (Path(p).parent.parent.parent.name,int(Path(p).parent.parent.name.split("-")[1])):p
