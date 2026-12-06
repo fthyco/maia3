@@ -128,6 +128,12 @@ def rate_name(rate):
 def train(task):
     kind,seed,rate,stage,cap=task
     folder=ROOT/stage/kind/f"seed-{seed}"/rate_name(rate);folder.mkdir(parents=True,exist_ok=True)
+    finished=folder/f"summary-{cap}.json"
+    if finished.exists():
+        result=json.loads(finished.read_text())
+        if stage=="main" and sha(result["best_checkpoint"])!=result["best_sha256"]:
+            raise ValueError("completed best checkpoint changed")
+        return result
     m,h=initial(kind,seed)
     params=[p for p in m.parameters() if p.requires_grad]
     opt=torch.optim.AdamW([{"params":params,"lr":rate[0]},{"params":h.parameters(),"lr":rate[1]}],
@@ -136,23 +142,25 @@ def train(task):
     rng=torch.Generator().manual_seed(seed)
     schedule=torch.randint(len(DATA["train"]["labels"]),(MAX_STEPS,BATCH),generator=rng).numpy()
     valix=np.load(ROOT/"pilot_val_indices.npy") if stage=="pilot" else None
-    resume=folder/"resume.pt";bestpath=folder/"best.pt"
+    resume=folder/"resume.pt";bestpath=None
     start=0;history=[];best=float("inf");beststep=None;anchor=float("inf");stale=0;stopped=False
     if resume.exists():
         s=torch.load(resume,weights_only=True,map_location="cpu")
         if s["identity"]!=[kind,seed,list(rate),stage]:raise ValueError("resume identity mismatch")
         m.load_state_dict(s["encoder"]);h.load_state_dict(s["head"]);opt.load_state_dict(s["optimizer"])
         torch.set_rng_state(s["rng"]);start=s["step"];history=s["history"];best=s["best"];beststep=s["beststep"];anchor=s["anchor"];stale=s["stale"];stopped=s["stopped"]
-        if beststep is not None and (not bestpath.exists() or torch.load(bestpath,weights_only=True,map_location="cpu")["step"]!=beststep):
-            raise ValueError("best checkpoint mismatch")
+        if beststep is not None:
+            bestpath=folder/f"best-{beststep:06d}.pt"
+            if not bestpath.exists() or torch.load(bestpath,weights_only=True,map_location="cpu")["step"]!=beststep:
+                raise ValueError("best checkpoint mismatch")
     def snapshot(step):
         return {"identity":[kind,seed,list(rate),stage],"step":step,"encoder":m.state_dict(),"head":h.state_dict()}
     def checkpoint(step,trainloss):
-        nonlocal best,beststep,anchor,stale,stopped
+        nonlocal best,beststep,bestpath,anchor,stale,stopped
         val=evaluate(m,h,"val",valix)
         history.append({"step":step,"validation":val,"training_loss_since_last":trainloss})
         if val["nll"]<best:
-            best=val["nll"];beststep=step;save(bestpath,snapshot(step))
+            best=val["nll"];beststep=step;bestpath=folder/f"best-{step:06d}.pt";save(bestpath,snapshot(step))
         if val["nll"]<anchor-MIN_DELTA:
             anchor=val["nll"];stale=0
         else:stale+=1
@@ -161,6 +169,9 @@ def train(task):
     def persist(step):
         save(resume,{**snapshot(step),"optimizer":opt.state_dict(),"rng":torch.get_rng_state(),"history":history,
                      "best":best,"beststep":beststep,"anchor":anchor,"stale":stale,"stopped":stopped})
+        # Remove obsolete best snapshots only after the resume state is committed.
+        for p in folder.glob("best-*.pt"):
+            if p!=bestpath:p.unlink()
     if not history:
         checkpoint(0,None);persist(0)
     loss_sum=0.;loss_n=0
@@ -263,7 +274,9 @@ def prepare(args,root,cache,hf):
         hashes["test"]=pack_rows(root/"data"/"test",read_rows(src,testids).to_pylist(),old)
         dump(pm,hashes)
     # Numerical parity gate against the cached official board tokens.
-    m=encoder(cfg(),ck);d=unpack(root/"data"/"train");ix=np.arange(16)
+    c=cfg()
+    if c.history!=8 or c.include_time_info:raise ValueError("unsupported encoder input configuration")
+    m=encoder(c,ck);d=unpack(root/"data"/"train");ix=np.arange(16)
     with torch.inference_mode():
         x,own,opp,a,y=inputs(d,ix)
         b=board_features(m,x,own,opp)
@@ -277,6 +290,11 @@ def prepare(args,root,cache,hf):
 
 def test_one(task):
     kind,seed,joint,frozen=task
+    folder=ROOT/"test";folder.mkdir(exist_ok=True)
+    p=folder/f"{kind}-{seed}.npz"
+    if p.exists() and p.with_suffix(".json").exists():
+        old=json.loads(p.with_suffix(".json").read_text())
+        if old.get("joint_sha256")==joint["best_sha256"] and old.get("frozen_sha256")==frozen["sha256"] and sha(p)==old["sha256"]:return old
     c=cfg();m=encoder(c,CKPT)
     if sha(joint["best_checkpoint"])!=joint["best_sha256"]:raise ValueError("joint checkpoint changed")
     s=torch.load(joint["best_checkpoint"],weights_only=True,map_location="cpu")
@@ -288,7 +306,7 @@ def test_one(task):
     folder=ROOT/"test";folder.mkdir(exist_ok=True)
     p=folder/f"{kind}-{seed}.npz";atomic_npz(p,joint=jrows,frozen=frows)
     result={"architecture":kind,"seed":seed,"joint":jm,"frozen":fm,"joint_step":joint["best_step"],
-            "frozen_step":frozen["step"],"paired_delta":{k:jm[k]-fm[k] for k in FIELDS},"row_metrics":str(p),"sha256":sha(p)}
+            "frozen_step":frozen["step"],"joint_sha256":joint["best_sha256"],"frozen_sha256":frozen["sha256"],"paired_delta":{k:jm[k]-fm[k] for k in FIELDS},"row_metrics":str(p),"sha256":sha(p)}
     dump(p.with_suffix(".json"),result);return result
 
 def paired_stats(results,root):
