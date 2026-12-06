@@ -6,6 +6,8 @@ import argparse
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
+import faulthandler
+import time
 import itertools
 import json
 import math
@@ -60,7 +62,7 @@ def init(root, out, mode):
         DATA = open_cache(Path(root))
         PROBE = np.load(OUT/"probe_targets.npz")
         return
-    ck = Path(resolve_checkpoint_path(resolve_model_spec("maia3-5m")))
+    ck = Path(resolve_checkpoint_path(resolve_model_spec("maia3-5m"),local_files_only=True))
     if sha(ck) != CKPT_SHA:
         raise ValueError("backbone changed")
     raw = torch.load(ck,weights_only=True,map_location="cpu")
@@ -69,12 +71,10 @@ def init(root, out, mode):
     OFFICIAL = BaseHead(C.dim_vit,C.head_hid_dim).eval()
     for name in ("proj_sq_from","proj_sq_to","promo_bias_proj"):
         getattr(OFFICIAL,name).load_state_dict(getattr(MODEL,name).state_dict())
-    exe = shutil.which("stockfish") or ("/usr/games/stockfish" if Path("/usr/games/stockfish").is_file() else None)
-    if exe:
-        ENGINE = chess.engine.SimpleEngine.popen_uci(exe)
-        ENGINE.configure({"Threads":1,"Hash":16})
-        import atexit
-        atexit.register(ENGINE.quit)
+    # Engine annotations are independent of greedy policy decisions.
+    # Do not launch UCI subprocesses in tournament workers.
+    faulthandler.enable()
+    faulthandler.dump_traceback_later(300,repeat=True)
 
 def load_head(path):
     if path == "official":
@@ -304,6 +304,18 @@ def new_game(opening, reverse):
         history.append(tokenize_board(board))
     return {"board":board,"history":history,"reverse":reverse,"moves":[]}
 
+def finished_record(g,i,left,right,outcome):
+    white_left=not g["reverse"]
+    result=outcome.result() if outcome else "*"
+    left_score=.5 if outcome is None or outcome.winner is None else float(outcome.winner==white_left)
+    pgn=chess.pgn.Game.from_board(g["board"])
+    pgn.headers["White"]=key(left if white_left else right)
+    pgn.headers["Black"]=key(right if white_left else left)
+    pgn.headers["Result"]=result
+    return {"opening":OPENINGS[i//2],"left_white":white_left,"result":result,
+            "termination":outcome.termination.name if outcome else "PLY_CAP_UNRESOLVED",
+            "left_score_operational":left_score,"moves":g["moves"],"pgn":str(pgn)}
+
 @torch.no_grad()
 def tournament(task):
     left,right,group=task
@@ -311,18 +323,40 @@ def tournament(task):
     folder.mkdir(parents=True,exist_ok=True)
     dest=folder/(key(left)+"__VS__"+key(right)+".json")
     hashes=[sha(p) if p!="official" else CKPT_SHA for p in (left,right)]
-    if dest.exists() and json.loads(dest.read_text()).get("hashes")==hashes:
-        return str(dest)
-    heads=[load_head(left),load_head(right)]
-    games=[new_game(o,rev) for o in OPENINGS for rev in (False,True)]
     cap=240
+    if dest.exists():
+        old=json.loads(dest.read_text())
+        if old.get("hashes")==hashes and len(old.get("games",[]))==20 and old.get("ply_cap")==cap and old.get("elo_condition")==1500:
+            return str(dest)
+        raise ValueError("existing match protocol mismatch: "+str(dest))
+    partial=dest.with_suffix(".partial")
+    records={}
+    if partial.exists():
+        old=json.loads(partial.read_text())
+        if old.get("hashes")!=hashes:
+            raise ValueError("partial checkpoint mismatch")
+        records={int(i):g for i,g in old["records"].items()}
+    heads=[load_head(left),load_head(right)]
+    games={i:new_game(OPENINGS[i//2],bool(i%2)) for i in range(20) if i not in records}
     captured=[]
     hook=MODEL.transformer.register_forward_hook(lambda m,i,o:captured.append(o.detach()))
+    last=time.monotonic()
+    print("match_start",group,key(left),key(right),f"{len(records)}/20",flush=True)
     try:
-        while True:
-            active=[g for g in games if g["board"].outcome(claim_draw=True) is None and g["board"].ply()<cap]
-            if not active:
+        while games:
+            for i,g in list(games.items()):
+                outcome=g["board"].outcome(claim_draw=True)
+                if outcome is not None or g["board"].ply()>=cap:
+                    records[i]=finished_record(g,i,left,right,outcome)
+                    dump(partial,{"hashes":hashes,"records":records})
+                    del games[i]
+                    print("game_finished",key(left),key(right),f"{len(records)}/20",records[i]["result"],flush=True)
+            if not games:
                 break
+            active=list(games.values())
+            if time.monotonic()-last>=30:
+                print("match_progress",key(left),key(right),f"{len(records)}/20","active",len(active),"max_ply",max(g["board"].ply() for g in active),flush=True)
+                last=time.monotonic()
             toks=torch.stack([get_historical_tokens(g["history"],C,0.,0.,0.,0.) for g in active])
             elo=torch.full((len(active),),1500)
             MODEL(toks,elo,elo)
@@ -335,6 +369,8 @@ def tournament(task):
                 legal=[legal_moves_to_actions(g["board"]) for g in rows]
                 a=collate_legal_actions(legal)
                 logits=score(heads[side],features[idx],a)
+                if not torch.isfinite(logits[a["action_mask"]]).all():
+                    raise RuntimeError("nonfinite legal logits")
                 probs=logits.softmax(-1)
                 ent=-(probs*probs.clamp_min(1e-30).log()).sum(1)
                 for j,g in enumerate(rows):
@@ -344,38 +380,19 @@ def tournament(task):
                     row={"side":side,"ply":board.ply(),"fen":board.fen(),"uci":move.uci(),
                          "entropy":float(ent[j]),"capture":board.is_capture(move),
                          "check":board.gives_check(move),"promotion":bool(move.promotion)}
-                    if ENGINE is not None and board.ply()%24 in (4,5):
-                        # Fixed node budget, paired best-move and chosen-move analyses.
-                        lim=chess.engine.Limit(nodes=1500)
-                        best=ENGINE.analyse(board,lim)["score"].pov(board.turn).score(mate_score=10000)
-                        chosen=ENGINE.analyse(board,lim,root_moves=[move])["score"].pov(board.turn).score(mate_score=10000)
-                        row["engine_cp_loss"]=max(0,best-chosen)
                     g["moves"].append(row)
                     board.push(move)
                     g["history"].append(tokenize_board(board))
     finally:
         hook.remove()
-    records=[]
-    for i,g in enumerate(games):
-        outcome=g["board"].outcome(claim_draw=True)
-        white_left=not g["reverse"]
-        result=outcome.result() if outcome else "*"
-        left_score=.5 if outcome is None or outcome.winner is None else float(outcome.winner==white_left)
-        pgn=chess.pgn.Game.from_board(g["board"])
-        pgn.headers["White"]=key(left if white_left else right)
-        pgn.headers["Black"]=key(right if white_left else left)
-        pgn.headers["Result"]=result
-        records.append({"opening":OPENINGS[i//2],"left_white":white_left,"result":result,
-                        "termination":outcome.termination.name if outcome else "PLY_CAP_UNRESOLVED",
-                        "left_score_operational":left_score,"moves":g["moves"],"pgn":str(pgn)})
+    records=[records[i] for i in range(20)]
     mean=sum(r["left_score_operational"] for r in records)/len(records)
-    # Finite point estimate with Jeffreys-style half-score smoothing, not a confidence interval.
     smooth=(mean*len(records)+.5)/(len(records)+1)
     dump(dest,{"left":left,"right":right,"hashes":hashes,"elo_condition":1500,
                "selection":"greedy legal policy, no search","ply_cap":cap,
-               "engine":"stockfish, 1500 nodes, fixed ply subsample" if ENGINE else None,
-               "score":mean,"relative_elo_smoothed":400*math.log10(smooth/(1-smooth)),
+               "engine":None,"score":mean,"relative_elo_smoothed":400*math.log10(smooth/(1-smooth)),
                "unresolved":sum(r["result"]=="*" for r in records),"games":records})
+    partial.unlink(missing_ok=True)
     print("matches",group,key(left),key(right),mean,flush=True)
     return str(dest)
 
