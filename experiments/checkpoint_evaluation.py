@@ -420,12 +420,12 @@ def tournament(task):
     print("matches",group,key(left),key(right),mean,flush=True)
     return str(dest)
 
-def parallel(tasks,fn,cache,out,mode):
-    with ProcessPoolExecutor(max_workers=5,mp_context=mp.get_context("spawn"),initializer=init,
+def parallel(tasks,fn,cache,out,mode,workers=5):
+    with ProcessPoolExecutor(max_workers=workers,mp_context=mp.get_context("spawn"),initializer=init,
                              initargs=(str(cache),str(out),mode)) as pool:
-        # Keep only five tasks in flight; fail without dispatching the remaining queue.
+        # Keep only one task per worker in flight; stop dispatching on error.
         queue=iter(tasks)
-        fs={pool.submit(fn,x) for x in itertools.islice(queue,5)}
+        fs={pool.submit(fn,x) for x in itertools.islice(queue,workers)}
         results=[]
         while fs:
             f=next(as_completed(fs))
@@ -564,6 +564,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("stage",choices=("diagnostics","matches","test"))
     p.add_argument("--root",default="results/cah-shared")
+    p.add_argument("--workers",type=int,choices=range(1,6),default=5)
     a=p.parse_args()
     root=Path(a.root).resolve()
     paths=checkpoint_paths(root/"train")
@@ -580,7 +581,7 @@ def main():
         final={ (Path(p).parent.parent.parent.name,int(Path(p).parent.parent.name.split("-")[1])):p
                 for p in paths if Path(p).stem=="step-006400"}
         jobs += [(final[(a,s)],final[(b,s)],"final") for s in SEEDS for a,b in itertools.combinations(KINDS,2)]
-        files=parallel(jobs,tournament,root/"cache",root,"matches")
+        files=parallel(jobs,tournament,root/"cache",root,"matches",workers=a.workers)
         dump(root/"matches_completed.json",files)
 
 if __name__=="__main__":
