@@ -319,21 +319,21 @@ def finished_record(g,i,left,right,outcome):
 @torch.no_grad()
 def tournament(task):
     left,right,group=task
-    folder=OUT/"matches"/group
+    folder=OUT/"matches_v2"/group
     folder.mkdir(parents=True,exist_ok=True)
     dest=folder/(key(left)+"__VS__"+key(right)+".json")
     hashes=[sha(p) if p!="official" else CKPT_SHA for p in (left,right)]
     cap=240
     if dest.exists():
         old=json.loads(dest.read_text())
-        if old.get("hashes")==hashes and len(old.get("games",[]))==20 and old.get("ply_cap")==cap and old.get("elo_condition")==1500:
+        if old.get("protocol_version")==2 and old.get("hashes")==hashes and len(old.get("games",[]))==20 and old.get("ply_cap")==cap and old.get("elo_condition")==1500:
             return str(dest)
         raise ValueError("existing match protocol mismatch: "+str(dest))
     partial=dest.with_suffix(".partial")
     records={}
     if partial.exists():
         old=json.loads(partial.read_text())
-        if old.get("hashes")!=hashes:
+        if old.get("protocol_version")!=2 or old.get("hashes")!=hashes:
             raise ValueError("partial checkpoint mismatch")
         records={int(i):g for i,g in old["records"].items()}
     heads=[load_head(left),load_head(right)]
@@ -348,7 +348,7 @@ def tournament(task):
                 outcome=g["board"].outcome(claim_draw=True)
                 if outcome is not None or g["board"].ply()>=cap:
                     records[i]=finished_record(g,i,left,right,outcome)
-                    dump(partial,{"hashes":hashes,"records":records})
+                    dump(partial,{"protocol_version":2,"hashes":hashes,"records":records})
                     del games[i]
                     print("game_finished",key(left),key(right),f"{len(records)}/20",records[i]["result"],flush=True)
             if not games:
@@ -361,34 +361,58 @@ def tournament(task):
             elo=torch.full((len(active),),1500)
             MODEL(toks,elo,elo)
             features=captured.pop()
+            # Freeze ownership BEFORE any board is mutated. Every encoder row
+            # corresponds to exactly one pre-move board and one player.
+            owners=[int((not g["board"].turn)^g["reverse"]) for g in active]
+            before=[g["board"].fen() for g in active]
+            plies=[g["board"].ply() for g in active]
+            pending=[]
             for side in (0,1):
-                idx=[i for i,g in enumerate(active) if int((not g["board"].turn)^g["reverse"])==side]
+                idx=[i for i,owner in enumerate(owners) if owner==side]
                 if not idx:
                     continue
                 rows=[active[i] for i in idx]
                 legal=[legal_moves_to_actions(g["board"]) for g in rows]
+                if not all(legal):
+                    raise RuntimeError("terminal board entered active batch")
                 a=collate_legal_actions(legal)
                 logits=score(heads[side],features[idx],a)
+                if logits.shape!=a["action_mask"].shape:
+                    raise RuntimeError("policy shape mismatch")
+                logits=logits.masked_fill(~a["action_mask"],-torch.inf)
                 if not torch.isfinite(logits[a["action_mask"]]).all():
                     raise RuntimeError("nonfinite legal logits")
                 probs=logits.softmax(-1)
                 ent=-(probs*probs.clamp_min(1e-30).log()).sum(1)
                 for j,g in enumerate(rows):
                     board=g["board"]
-                    u=legal[j][int(logits[j].argmax())][3]
+                    if board.fen()!=before[idx[j]]:
+                        raise RuntimeError("stale encoder features")
+                    u=legal[j][int(logits[j,:len(legal[j])].argmax())][3]
                     move=chess.Move.from_uci(u if board.turn else mirror_move(u))
                     row={"side":side,"ply":board.ply(),"fen":board.fen(),"uci":move.uci(),
                          "entropy":float(ent[j]),"capture":board.is_capture(move),
                          "check":board.gives_check(move),"promotion":bool(move.promotion)}
-                    g["moves"].append(row)
-                    board.push(move)
-                    g["history"].append(tokenize_board(board))
+                    if move not in board.legal_moves:
+                        raise RuntimeError("illegal selected move")
+                    pending.append((idx[j],g,move,row))
+            if sorted(i for i,_,_,_ in pending)!=list(range(len(active))):
+                raise RuntimeError("expected exactly one decision per active game")
+            # Apply decisions only after both player groups have been scored.
+            for i,g,move,row in pending:
+                if g["board"].fen()!=before[i]:
+                    raise RuntimeError("board changed before applying decision")
+                g["moves"].append(row)
+                g["board"].push(move)
+                g["history"].append(tokenize_board(g["board"]))
+                if g["board"].ply()!=plies[i]+1:
+                    raise RuntimeError("expected exactly one ply per encoder pass")
     finally:
         hook.remove()
     records=[records[i] for i in range(20)]
     mean=sum(r["left_score_operational"] for r in records)/len(records)
     smooth=(mean*len(records)+.5)/(len(records)+1)
-    dump(dest,{"left":left,"right":right,"hashes":hashes,"elo_condition":1500,
+    dump(dest,{"protocol_version":2,"left":left,"right":right,"hashes":hashes,"elo_condition":1500,
                "selection":"greedy legal policy, no search","ply_cap":cap,
                "engine":None,"score":mean,"relative_elo_smoothed":400*math.log10(smooth/(1-smooth)),
                "unresolved":sum(r["result"]=="*" for r in records),"games":records})
@@ -399,8 +423,23 @@ def tournament(task):
 def parallel(tasks,fn,cache,out,mode):
     with ProcessPoolExecutor(max_workers=5,mp_context=mp.get_context("spawn"),initializer=init,
                              initargs=(str(cache),str(out),mode)) as pool:
-        fs=[pool.submit(fn,x) for x in tasks]
-        return [f.result() for f in as_completed(fs)]
+        # Keep only five tasks in flight; fail without dispatching the remaining queue.
+        queue=iter(tasks)
+        fs={pool.submit(fn,x) for x in itertools.islice(queue,5)}
+        results=[]
+        while fs:
+            f=next(as_completed(fs))
+            fs.remove(f)
+            try:
+                results.append(f.result())
+            except BaseException:
+                for other in fs:
+                    other.cancel()
+                raise
+            nxt=next(queue,None)
+            if nxt is not None:
+                fs.add(pool.submit(fn,nxt))
+        return results
 
 def prepare_holdout(root):
     """Generate a single shared held-out Parquet from fresh games, independent of LR selection."""
